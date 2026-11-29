@@ -1276,6 +1276,8 @@ class OrderedItemsView(View):
     ## If should count total items for html output
     count_total = None
     pagination_values = ['*']
+    ## Load ids first, then retrieve full data
+    pagination_defer = False
     ## used to avoid full table scan
     table_scan_limit = 0
     
@@ -1330,7 +1332,7 @@ class OrderedItemsView(View):
     
     @classmethod
     async def apply_pagination(cls, qs, page=0, limit=10, order='desc',
-        key='pk', count=False, values=None, scan_limit=0):
+        key='pk', count=False, values=None, scan_limit=0, defer=False):
         '''
         Constructs pagination for queryset.
         qs: Django query set.
@@ -1341,6 +1343,7 @@ class OrderedItemsView(View):
         count: if should count total, bool
         values: if empty, returns ids only. If ['*'], returns full object. If contains list of properties, only those properties are returned.
         scan_limit: disallow full table scan, limits to number of rows to search.
+        defer: load pk only first, then do additional query to load full data. Bool.
         returns queryset with page_prev_key, page_next_key, page_items properties.
         '''
         prev_key = None
@@ -1437,6 +1440,11 @@ class OrderedItemsView(View):
         else:
             qs.page_first_item = None
         
+        if defer and not values and qs.page_items:
+            qs_defer = qs.model.objects.filter(**{f'{key}__in': qs.page_items})
+            qs_defer = qs_defer.order_by(f'-{key}' if order == "desc" else key)
+            qs.page_items = [item async for item in qs_defer]
+        
         qs.page_prev_key = prev_key
         qs.page_n = page
         qs.page_limit = limit
@@ -1472,7 +1480,8 @@ class OrderedItemsView(View):
         return await self.apply_pagination(
             qs=qs, page=page, limit=self.limit, order=self.order,
             key=self.order_by, values=self.pagination_values,
-            count=count_total, scan_limit=self.table_scan_limit
+            count=count_total, scan_limit=self.table_scan_limit,
+            defer=self.pagination_defer
         )
     
     async def get(self, request, *args, **kwargs):
@@ -1717,7 +1726,9 @@ class Outbox(OrderedItemsView):
     template = 'messy/fediverse/replies.html'
     pageTitle = 'Local Posts'
     pageClass = 'messy-fediverse-page-posts'
-    table_scan_limit = 10000
+    # table_scan_limit = 10000
+    pagination_defer = True
+    pagination_values = None
     
     async def set_filter(self, request, *args, **kwargs):
         fediverseUser = fediverse_factory(request)
@@ -1740,7 +1751,7 @@ class Outbox(OrderedItemsView):
             activity_type__in=('CRE', 'ANN', 'UPD'),
             disabled=False,
             incoming=False,
-            uri__istartswith=fediverseUser.id,
+            object_uri__istartswith=path.join(fediverseUser.id, 'status', ''),
             # actor_uri=fediverseUser.id,
             **q_params
         )
@@ -1810,8 +1821,8 @@ class Outbox(OrderedItemsView):
                 disabled=False,
                 incoming=False,
                 ## Ours
-                uri__istartswith=fediverseUser.id,
-                # actor_uri=fediverseUser.id,
+                object_uri__istartswith=path.join(fediverseUser.id, 'status', ''),
+                #actor_uri=fediverseUser.id,
                 **q_params
             )
         
@@ -2094,14 +2105,19 @@ class HighlightsFeed(OrderedItemsView):
     template = 'messy/fediverse/replies.html'
     pageTitle = 'Hightlights'
     pageClass = 'messy-fediverse-page-highlights'
-    table_scan_limit = 5000
+    # table_scan_limit = 5000
+    pagination_defer = True
+    pagination_values = None
     
     async def set_filter(self, request, *args, **kwargs):
+        fediverseUser = fediverse_factory(request)
+        
         self.query_filter = (
             Q(
-                Q(activity_type='CRE') | Q(activity_type='UPD'),
-                ## Exclude updated
+                ~Q(uri__istartswith=fediverseUser.id),
+                ## Exclude old versions
                 Q(updated_by_activity_uri='') | Q(updated_by_activity_uri=None),
+                activity_type__in=('CRE', 'UPD'),
                 # object_type='Note',
                 disabled=False,
                 incoming=True,
@@ -2111,15 +2127,17 @@ class HighlightsFeed(OrderedItemsView):
             ## 'Delete' type.
             ~Exists(self.model.objects.filter(
                 activity_type='DEL',
-                object_uri=OuterRef('object_uri')
+                object_uri=OuterRef('object_uri'),
+                pk__gt=OuterRef('pk'),
             )),
             ## Select objects liked or announced by us
             Exists(self.model.objects.filter(
-                Q(activity_type='LKE') | Q(activity_type='ANN'),
+                activity_type__in=('LKE', 'ANN'),
                 object_uri=OuterRef('object_uri'),
                 incoming=False,
-                pk__gte=OuterRef('pk') - self.table_scan_limit,
-                pk__lte=OuterRef('pk') + self.table_scan_limit,
+                uri__istartswith=fediverseUser.id,
+                # pk__gte=OuterRef('pk') - self.table_scan_limit,
+                # pk__lte=OuterRef('pk') + self.table_scan_limit,
             )),
         )
         
@@ -2144,7 +2162,9 @@ class UnansweredFeedView(OrderedItemsView):
     pageDescription = 'Abandoned dialogs in threads.'
     pageClass = 'messy-fediverse-page-unanswered'
     count_total = False
-    table_scan_limit = 5000
+    # table_scan_limit = 5000
+    pagination_defer = True
+    pagination_values = None
     
     async def set_filter(self, request, *args, **kwargs):
         fediverse_actor = fediverse_factory(request)
@@ -2167,14 +2187,17 @@ class UnansweredFeedView(OrderedItemsView):
                 uri__istartswith=fediverse_actor.id,
                 context=OuterRef('context'),
                 in_reply_to_uri=OuterRef('object_uri'),
-                pk__gt=OuterRef('pk')
-                
+                ## limiting lookup, and additional -500
+                ## for case when we fetched the post,
+                ## so that it's pk may become greater than our reply.
+                pk__gt=OuterRef('pk') - 500,
             )),
             ## Skip our activities
             ~Q(uri__istartswith=fediverse_actor.id),
             ## Skip old versions
             Q(updated_by_activity_uri__isnull=True) | Q(updated_by_activity_uri=''),
             disabled=False,
+            incoming=True,
             activity_type__in=('CRE', 'UPD'),
             ## Answers to us
             in_reply_to_uri__istartswith=fediverse_actor.id,

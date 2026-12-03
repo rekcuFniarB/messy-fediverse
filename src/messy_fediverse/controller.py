@@ -1788,12 +1788,15 @@ class Outbox(OrderedItemsView):
                 )
             )
             
-            ## Subquery to match first row in context
+            ## Subquery to match first row in the context
             qs_non_first = (
                 self.model.objects.filter(
                     context=OuterRef('context'),
                     pk__lt=OuterRef('pk'),
-                    activity_type='CRE',
+                    activity_type__in=('CRE', 'UPD'),
+                    updated_by_activity_uri='',
+                    ## Ours
+                    # object_uri__istartswith=path.join(fediverseUser.id, 'status', ''),
                     actor_uri=OuterRef('actor_uri'),
                     disabled=False,
                 )

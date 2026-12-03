@@ -85,7 +85,17 @@
                 {% if item.is_local %}target="_self"{% else %}target="_blank"{% endif %}
                 rel="noopener"
             >
-                <time datetime="{{ item.published.isoformat }}">{{ item.published|date }} {{ item.published|time }}</time>
+                {% spaceless %}
+                <time datetime="{{ item.published.isoformat }}">
+                    {{ item.published|date }} {{ item.published|time }}
+                    
+                    {% if item.updated %}
+                    <span title="{{ item.updated }}"
+                        data-updated-timestamp="{{ item.updated }}"
+                        class="label-updated">*</span>
+                    {% endif %}
+                </time>
+                {% endspaceless %}
             </a>
             {% endspaceless %}
         </header>

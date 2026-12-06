@@ -195,6 +195,42 @@ class Activity(models.Model):
                     break
         return activity
     
+    @classmethod
+    def q_deleted(cls):
+        '''Subquery for deleted. Usage:
+        Activity.objects.filter(~Activity.q_deleted(), object_uri='https://example.com')
+        '''
+        return models.Exists(cls.objects.filter(
+            object_uri=models.OuterRef('object_uri'),
+            activity_type='DEL',
+            actor_uri=models.OuterRef('actor_uri'),
+            disabled=False,
+            pk__gt=models.OuterRef('pk'),
+        ))
+    
+    @classmethod
+    def q_undone(cls):
+        '''Subquery for undone activity. Usage:
+        Activity.objects.filter(~Activity.q_undone(), object_uri='https://example.com')
+        '''
+        return models.Exists(cls.objects.filter(
+            activity_type='UND',
+            uri=models.OuterRef('uri'),
+            incoming=False,
+            actor_uri=models.OuterRef('actor_uri'),
+            pk__gt=models.OuterRef('pk'),
+        ))
+    
+    @classmethod
+    def q_actual(cls):
+        '''Query to exclude old versions.'''
+        return models.Q(updated_by_activity_uri='') | models.Q(updated_by_activity_uri__isnull=True)
+    
+    @classmethod
+    def q_initial(cls):
+        '''Select thread starting messages.'''
+        return models.Q(in_reply_to_uri='') | models.Q(in_reply_to_uri__isnull=True)
+    
     def __str__(self):
         action = dict(Activity.TYPES).get(self.activity_type, '')
         ts = self.ts.strftime('%Y-%m-%d %H:%M:%S')

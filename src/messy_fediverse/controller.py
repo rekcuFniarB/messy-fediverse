@@ -13,7 +13,7 @@ from django.utils.decorators import method_decorator
 from django.templatetags.static import static as _staticurl
 from django.utils.html import strip_tags
 from django.forms.models import model_to_dict
-from django.db.models import Q, F, Exists, OuterRef, Subquery, Count, Max as DbMax, Min as DbMin
+from django.db.models import QuerySet, Q, F, Exists, OuterRef, Subquery, Count, Max as DbMax, Min as DbMin
 from django.db.models.functions import Now as DbNow
 from django.db.models import prefetch_related_objects
 from .forms import InteractForm, InteractSearchForm, ReplyForm, TagForm, TaggedObjectForm
@@ -1266,6 +1266,8 @@ class OrderedItemsView(View):
     limit = 10
     order = 'desc'
     order_by = 'pk'
+    ## Properties to select.
+    ## Model fields or activity properties
     select = []
     _page_params = None
     pageTitle = ''
@@ -1283,12 +1285,27 @@ class OrderedItemsView(View):
     
     @classmethod
     async def object_to_dict(cls, obj, fields=[]):
-        if hasattr(obj, 'get_dict'):
-            d = obj.get_dict()
-        else:
-            d = model_to_dict(obj)
+        def _to_dict(obj):
+            if hasattr(obj, 'get_dict'):
+                return obj.get_dict()
+            else:
+                return model_to_dict(obj)
         
-        if len(fields):
+        d = {}
+        if not fields:
+            d = _to_dict(obj)
+        else:
+            for f in fields:
+                try:
+                    ## trying to guiess if f is model field
+                    obj._meta.get_field(f)
+                    ## if does not fail, it is a model field
+                    d[f] = getattr(obj, f, None)
+                except:
+                    ## not the model field
+                    d = _to_dict(obj)
+                    break
+            
             ## Filtering keys
             d = {k: d.get(k) for k in fields}
         
@@ -1399,7 +1416,7 @@ class OrderedItemsView(View):
         elif values:
             ## Retrieving particular properties only
             if key not in values:
-                values.append(key)
+                values = tuple([key, *values])
             qs.page_items = [
                 item async for item in qs.only(*values)[:limit + 1]
             ]
@@ -1460,19 +1477,19 @@ class OrderedItemsView(View):
         return self.query_filter
     
     async def get_queryset(self):
-        try:
-            page = int(self.request.GET.get('page', 0))
-        except:
-            page = 0
+        page = self.request.GET.get('page', '')
+        page = int(page) if page.isdigit() else 0
         
-        if type(self.query_filter) is dict:
+        if isinstance(self.query_filter, QuerySet):
+            qs = self.query_filter
+        elif isinstance(self.query_filter, dict):
             qs = self.model.objects.filter(**self.query_filter)
-        elif type(self.query_filter) is list or type(self.query_filter) is tuple:
+        elif isinstance(self.query_filter, (list, tuple)):
             qs = self.model.objects.filter(*self.query_filter)
         elif isinstance(self.query_filter, Q):
             qs = self.model.objects.filter(self.query_filter)
         else:
-            qs = self.models.objects.all()
+            qs = self.model.objects.all()
         
         ## If should count total.
         count_total = (self.count_total is None and is_json_request(self.request)) or self.count_total
@@ -1672,10 +1689,7 @@ class Blockers(OrderedItemsView):
     async def set_filter(self, request, *args, **kwargs):
         fediverseUser = fediverse_factory(request)
         self.query_filter = Q(
-            ~Exists(self.model.objects.filter(
-                activity_type='UND',
-                object_uri=OuterRef('uri')
-            )),
+            ~self.model.q_undone(),
             activity_type='BLK',
             disabled=False,
             object_uri=fediverseUser.id,
@@ -1743,11 +1757,7 @@ class Outbox(OrderedItemsView):
             ## Ignore deleted, e.g.
             ## there are no acvitities with
             ## 'Delete' type.
-            ~Exists(self.model.objects.filter(
-                activity_type='DEL',
-                pk__gt=OuterRef('pk'),
-                object_uri=OuterRef('object_uri')
-            )),
+            ~self.model.q_deleted(),
             activity_type__in=('CRE', 'ANN', 'UPD'),
             disabled=False,
             incoming=False,
@@ -1812,10 +1822,7 @@ class Outbox(OrderedItemsView):
                 ## Ignore deleted, e.g.
                 ## there are no acvitities with
                 ## 'Delete' type.
-                ~Exists(self.model.objects.filter(
-                    activity_type='DEL',
-                    object_uri=OuterRef('object_uri')
-                )),
+                ~self.model.q_deleted(),
                 ## Filter by first replies
                 # Exists(qs_sub),
                 ## Non starting posts
@@ -1843,10 +1850,7 @@ class Outbox(OrderedItemsView):
                 ## Ignore deleted, e.g.
                 ## there are no acvitities with
                 ## 'Delete' type.
-                ~Exists(self.model.objects.filter(
-                    activity_type='DEL',
-                    object_uri=OuterRef('object_uri')
-                )),
+                ~self.model.q_deleted(),
                 disabled=False,
                 activity_type__in=('CRE', 'UPD'),
                 context=thread_context,
@@ -1976,11 +1980,7 @@ class GlobalFeed(OrderedItemsView):
             ## Ignore deleted, e.g.
             ## there are no acvitities with
             ## 'Delete' type.
-            ~Exists(self.model.objects.filter(
-                activity_type='DEL',
-                object_uri=OuterRef('object_uri'),
-                pk__gt=OuterRef('pk')
-            )),
+            ~self.model.q_deleted(),
             ## Excluding older objects if
             ## there are updated ones.
             ## (e.g. we keep last one)
@@ -1988,14 +1988,17 @@ class GlobalFeed(OrderedItemsView):
             #     object_uri=OuterRef('object_uri'),
             #     pk__gt=OuterRef('pk')
             # )),
-            Q(updated_by_activity_uri='') | Q(updated_by_activity_uri__isnull=True),
-            (
-                ## inReplyTo is null
-                Q(activity_data__object__inReplyTo=None)
-                ## inReplyTo property is missing
-                | Q(activity_data__object__inReplyTo__isnull=True)
-            ),
-            activity_data__object__type='Note',
+            self.model.q_actual(),
+            ## This checks json properties
+            # (
+            #     ## inReplyTo is null
+            #     Q(activity_data__object__inReplyTo=None)
+            #     ## inReplyTo property is missing
+            #     | Q(activity_data__object__inReplyTo__isnull=True)
+            # ),
+            self.model.q_initial(),
+            # activity_data__object__type='Note',
+            object_type='Note',
             disabled=False,
             incoming=True,
             **q_params
@@ -2110,38 +2113,37 @@ class HighlightsFeed(OrderedItemsView):
     pageClass = 'messy-fediverse-page-highlights'
     # table_scan_limit = 5000
     pagination_defer = True
-    pagination_values = None
+    select = ('object_uri',)
+    pagination_values = ('object_uri',)
     
     async def set_filter(self, request, *args, **kwargs):
         fediverseUser = fediverse_factory(request)
         
-        self.query_filter = (
-            Q(
-                ~Q(uri__istartswith=fediverseUser.id),
-                ## Exclude old versions
-                Q(updated_by_activity_uri='') | Q(updated_by_activity_uri=None),
-                activity_type__in=('CRE', 'UPD'),
-                # object_type='Note',
-                disabled=False,
-                incoming=True,
-            ),
-            ## Ignore deleted, e.g.
-            ## there are no acvitities with
-            ## 'Delete' type.
-            ~Exists(self.model.objects.filter(
-                activity_type='DEL',
-                object_uri=OuterRef('object_uri'),
-                pk__gt=OuterRef('pk'),
-            )),
-            ## Select objects liked or announced by us
+        self.query_filter = self.model.objects.filter(
+            ## Excluding self likes
+            ~Q(object_uri__istartswith=fediverseUser.id),
+            ## Excluding undone
+            ~Activity.q_undone(),
+            ## Check if we have liked object
             Exists(self.model.objects.filter(
+                activity_type__in=('CRE', 'UPD'),
+                disabled=False,
+                object_uri=OuterRef('object_uri'),
+            )),
+            ## Exclude duplicate actions
+            ## (like and announces we treat as same)
+            ~Exists(self.model.objects.filter(
                 activity_type__in=('LKE', 'ANN'),
                 object_uri=OuterRef('object_uri'),
-                incoming=False,
-                uri__istartswith=fediverseUser.id,
-                # pk__gte=OuterRef('pk') - self.table_scan_limit,
-                # pk__lte=OuterRef('pk') + self.table_scan_limit,
+                actor_uri=OuterRef('actor_uri'),
+                disabled=False,
+                pk__gt=OuterRef('pk'),
             )),
+            activity_type__in=('LKE', 'ANN'),
+            ## Outgoing
+            incoming=False,
+            disabled=False,
+            uri__istartswith=fediverseUser.id,
         )
         
         return self.query_filter
@@ -2154,6 +2156,31 @@ class HighlightsFeed(OrderedItemsView):
             return True
         
         return False
+    
+    async def postprocess(self, request, data):
+        if is_json_request(request):
+            return data
+        
+        ## Now we have list of liked object uris,
+        ## here we load actual objects.
+        
+        ## Contains list of object uris
+        if data['orderedItems']:
+            qs_activities = self.model.objects.filter(
+                ## Doesn't have delete activity
+                ~self.model.q_deleted(),
+                ## Exclude old versions
+                Activity.q_actual(),
+                activity_type__in=('CRE', 'UPD'),
+                object_uri__in=data['orderedItems'],
+                disabled=False,
+            )
+            async for a in qs_activities:
+                a_dict = a.get_dict()
+                ## Replacing object_uri with activity dict.
+                data['orderedItems'][data['orderedItems'].index(a.object_uri)] = a_dict
+        
+        return await super().postprocess(request, data)
 
 class UnansweredFeedView(OrderedItemsView):
     '''
@@ -2196,9 +2223,9 @@ class UnansweredFeedView(OrderedItemsView):
                 pk__gt=OuterRef('pk') - 500,
             )),
             ## Skip our activities
-            ~Q(uri__istartswith=fediverse_actor.id),
+            ~Q(actor_uri=fediverse_actor.id),
             ## Skip old versions
-            Q(updated_by_activity_uri__isnull=True) | Q(updated_by_activity_uri=''),
+            self.model.q_actual(),
             disabled=False,
             incoming=True,
             activity_type__in=('CRE', 'UPD'),

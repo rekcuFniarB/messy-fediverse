@@ -524,7 +524,7 @@ async def save_activity(request, activity_dict, caller=''):
     ## Mark as already processed
     ## Probably we are already in the worker
     if '_response' in activity_dict:
-        activity.processing_status = 20
+        activity.processing_status = -worker_pid if worker_pid else -1
     
     if saving_allowed:
         try:
@@ -641,7 +641,7 @@ async def save_activity(request, activity_dict, caller=''):
                 followers = Follower.objects.filter(uri=apobject['actor'], object_uri=apobject['object'])
                 await followers.aupdate(disabled=True, accepted=False)
     
-    if (activity_type in ('Create', 'Announce', 'Like', 'Block', 'Undo')
+    if (activity_type in ('Create', 'Announce', 'Like', 'Block', 'Undo', 'Follow')
         and activity.incoming
         ## ignore fetched by us
         and caller != 'Replies.fetch_parents'):

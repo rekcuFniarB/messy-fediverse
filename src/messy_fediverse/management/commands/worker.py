@@ -204,46 +204,47 @@ class Command(BaseCommand):
                         else:
                             activity.activity_type = 'INV'
                             activity.activity_data['_verified'] = 'fail'
-                            await sync_to_async(activity.save)()
+                            await activity.asave()
                 
                 self.stderr.flush()
                 
-                try:
-                    ## Thread fetcher to be moved into separate worker
-                    result = await Replies.fetch_parents(original_request, activity.object_uri)
-                    if (
-                        type(result) is dict
-                        and 'root' in result
-                        and type(result['root']) is dict
-                        and 'object' in result['root']
-                        and type(result['root']['object']) is dict
-                        and 'id' in result['root']['object']
-                    ):
-                        result = result['root']['object']['id']
+                if activity.activity_type in ('CRE', 'UPD', 'ANN', 'LKE'):
+                    try:
+                        ## Thread fetcher to be moved into separate worker
+                        result = await Replies.fetch_parents(original_request, activity.object_uri)
+                        if (
+                            type(result) is dict
+                            and 'root' in result
+                            and type(result['root']) is dict
+                            and 'object' in result['root']
+                            and type(result['root']['object']) is dict
+                            and 'id' in result['root']['object']
+                        ):
+                            result = result['root']['object']['id']
+                            self.stderr.write(
+                                self.style.SUCCESS(f"DEBUG: Fetched root: {result}")
+                            )
+                        else:
+                            self.stderr.write(
+                                self.style.WARNING(f"ERROR: couldn't fetch root for: {activity.object_uri}")
+                            )
+                    
+                    except BaseException as e:
                         self.stderr.write(
-                            self.style.SUCCESS(f"DEBUG: Fetched root: {result}")
+                            self.style.ERROR(f"ERROR: Fetching root failed: #{activity.pk} {activity}: {e}")
                         )
-                    else:
-                        self.stderr.write(
-                            self.style.WARNING(f"ERROR: couldn't fetch root for: {activity.object_uri}")
-                        )
-                
-                except BaseException as e:
-                    self.stderr.write(
-                        self.style.ERROR(f"ERROR: Fetching root failed: #{activity.pk} {activity}: {e}")
-                    )
-                    if self.isSqlLostException(e):
-                        ## Got exception
-                        ## 'Lost connection to MySQL server during query'
-                        ## Will retry in next iteration
-                        await sync_to_async(close_old_connections)()
-                        continue
-                    else:
-                        # raise
-                        trace_text = traceback.format_exc()
-                        self.stderr.write(
-                            self.style.ERROR(f"TRACE: \n{trace_text}")
-                        )
+                        if self.isSqlLostException(e):
+                            ## Got exception
+                            ## 'Lost connection to MySQL server during query'
+                            ## Will retry in next iteration
+                            await sync_to_async(close_old_connections)()
+                            continue
+                        else:
+                            # raise
+                            trace_text = traceback.format_exc()
+                            self.stderr.write(
+                                self.style.ERROR(f"TRACE: \n{trace_text}")
+                            )
                 
                 is_done = True
                 

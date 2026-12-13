@@ -140,7 +140,7 @@ def reversepath(name, path):
 
 def staticurl(request, path):
     path = _staticurl(path)
-    if not path.startswith('http://') and not path.startswith('https://'):
+    if not is_url(path):
         path = f'https://{request.site.domain}/{path.lstrip("/")}'
     return path
 
@@ -161,6 +161,23 @@ def normalize_url(url):
         qs_parts = tuple(filter(lambda x: x, qs_parts))
         url = '&'.join(qs_parts)
     return url
+
+def splice_path(origin='/', path='/', place='X'):
+    '''
+    Merges two paths. Example:
+    origin = https://example.com/foo/X/baz/
+    path = https://example.com/bar/baz/
+    Output will be https://example.com/foo/bar/baz/
+    '''
+    l1 = origin.split('/')
+    l2 = path.split('/')
+    l3 = []
+    for x in l2:
+        if x and x not in l1:
+            l3.append(x)
+    idx = l1.index(place)
+    l1[idx:idx+1] = l3
+    return '/'.join(l1)
 
 async def log_request(request, data=None, force=False):
     if force or (settings.MESSY_FEDIVERSE.get('LOG_REQUESTS_TO_MAIL', False) and request.method == 'POST'):
@@ -674,7 +691,7 @@ async def get_actor_info(request, activity_dict: dict) -> dict:
             if ('webfinger' not in activity_dict['_actor_info']
                 or type(activity_dict['_actor_info']['webfinger']) is not str
                 or '@' not in activity_dict['_actor_info']['webfinger']):
-                ## Actually looks like webfinger propertin in the profile is new mastodon feature.
+                ## Actually looks like webfinger property in the profile is new mastodon feature.
                 activity_dict['_actor_info']['webfinger'] = activity_dict['_actor_info'].get('user@host')
             
             ## Making dict smaller
@@ -1734,6 +1751,52 @@ class Blockers(OrderedItemsView):
             return True
         
         return False
+
+class RepliesView(OrderedItemsView):
+    model = Activity
+    template = 'messy/fediverse/replies.html'
+    pageTitle = 'Replies'
+    pageClass = 'messy-fediverse-page-replies'
+    pagination_defer = True
+    
+    async def set_filter(self, request, rpath, *args, **kwargs):
+        if is_json_request(request):
+            self.select = ('object_uri',)
+            self.pagination_values = ('object_uri',)
+        
+        object_uri = request.build_absolute_uri(reversepath('status', rpath))
+        ## Usually already stripped
+        rpath = rpath.strip('/')
+        rpath = f'/{rpath}/'
+        ## This is for blog posts and other site content.
+        custom_uri = request.build_absolute_uri(rpath)
+        
+        activity = await (
+            self.model.objects.filter(
+                self.model.q_actual(),
+                ~self.model.q_deleted(),
+                activity_type__in=('CRE', 'UPD'),
+                object_uri__in=(object_uri, custom_uri),
+                disabled=False,
+            )
+            .only('pk', 'object_uri', 'context')
+            .order_by(self.order_by)
+            .afirst()
+        )
+        
+        if activity is None:
+            raise Http404('No such object');
+        
+        self.query_filter = self.model.objects.filter(
+            self.model.q_actual(),
+            ~self.model.q_deleted(),
+            activity_type__in=('CRE', 'UPD'),
+            in_reply_to_uri=activity.object_uri,
+            context=activity.context,
+            disabled=False,
+        )
+        
+        return self.query_filter
 
 class Outbox(OrderedItemsView):
     model = Activity
@@ -2867,6 +2930,16 @@ class Interact(View):
             
             redirect_path = None
             if data['activity']:
+                
+                if type(data['activity'].get('object')) is dict:
+                    if data['activity'].get('type') in ('Create', 'Update'):
+                        ## Making replies url
+                        url_replies_template = request.build_absolute_uri(reversepath('custom-page-replies', '---'))
+                        url_replies = (data['activity']['object'].get('url')
+                            or data['activity']['object'].get('id'))
+                        url_replies = splice_path(url_replies_template, url_replies, '---')
+                        data['activity']['object']['replies'] = url_replies
+                        
                 ## Presave. Will also be saved after
                 ## activity is federated
                 await save_activity(request, data['activity'], 'Interact.post')

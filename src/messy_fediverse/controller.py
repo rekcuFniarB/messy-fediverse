@@ -1797,6 +1797,16 @@ class RepliesView(OrderedItemsView):
         )
         
         return self.query_filter
+    
+    async def allowed(self):
+        '''Who is allowed to see this data'''
+        if is_json_request(self.request):
+            return True
+        
+        if await request_user_is_authenticated(self.request):
+            return True
+        
+        return False
 
 class Outbox(OrderedItemsView):
     model = Activity

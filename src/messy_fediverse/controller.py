@@ -1809,19 +1809,29 @@ class Outbox(OrderedItemsView):
     
     async def set_filter(self, request, *args, **kwargs):
         fediverseUser = fediverse_factory(request)
-        q_params = {'updated_by_activity_uri': ''}
+        q_params = {
+            'activity_type__in': ('CRE', 'UPD'),
+        }
+        q_args = [self.model.q_actual()]
         
+        ## This is for our frontend
         if request.GET.get('noreplies'):
             ## where context equals object_uri,
             ## e.g. initial posts
-            q_params['context'] = F('object_uri')
+            # q_params['context'] = F('object_uri')
+            # q_params['in_reply_to_uri'] = ''
+            q_args.append(self.model.q_initial())
+            q_params['public'] = True
+        else:
+            ## json response for s2s, we respond with annonce activities too
+            q_params['activity_type__in'] = ('CRE', 'ANN', 'UPD')
         
         self.query_filter = Q(
+            *q_args,
             ## Ignore deleted, e.g.
             ## there are no acvitities with
             ## 'Delete' type.
             ~self.model.q_deleted(),
-            activity_type__in=('CRE', 'ANN', 'UPD'),
             disabled=False,
             incoming=False,
             object_uri__istartswith=path.join(fediverseUser.id, 'status', ''),
@@ -1876,6 +1886,7 @@ class Outbox(OrderedItemsView):
             )
             
             self.query_filter = Q(
+                *q_args,
                 # Exists(qs_has_other),
                 ## Skip threads started by us
                 ~Exists(qs_we_started),
@@ -1890,7 +1901,6 @@ class Outbox(OrderedItemsView):
                 # Exists(qs_sub),
                 ## Non starting posts
                 ~Q(object_uri=F('context')),
-                activity_type__in=('CRE', 'UPD'),
                 disabled=False,
                 incoming=False,
                 ## Ours
@@ -1910,12 +1920,12 @@ class Outbox(OrderedItemsView):
             # ).values('context')[:1]
             
             self.query_filter = Q(
+                *q_args,
                 ## Ignore deleted, e.g.
                 ## there are no acvitities with
                 ## 'Delete' type.
                 ~self.model.q_deleted(),
                 disabled=False,
-                activity_type__in=('CRE', 'UPD'),
                 context=thread_context,
                 **q_params
             )

@@ -28,6 +28,11 @@ class Activity(models.Model):
     class Meta:
         verbose_name_plural = 'Activities'
     
+        indexes = [
+            models.Index(fields=['incoming', 'disabled', 'activity_type', 'public', 'id']),
+        ]
+
+    
     TYPES = (
         ('',             ''),
         ## Was fetched by us
@@ -87,6 +92,9 @@ class Activity(models.Model):
         max_length=255, blank=True)
     ## Used for internal moderation
     disabled = models.BooleanField('Disabled', default=False, null=False)
+    ## Non public posts will not be seen from the web interface
+    ## but will still appear in federation.
+    public = models.BooleanField('Public', default=True, null=False, db_default=True)
     processing_status = models.IntegerField(
         'Processing status',
         default=0, null=False, blank=True
